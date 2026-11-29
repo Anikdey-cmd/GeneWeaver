@@ -2,6 +2,7 @@
 """CPU-based CRISPR off-target detection pipeline for GeneWeaver."""
 
 from pathlib import Path
+from collections.abc import Callable
 
 from src.config import (
     DEFAULT_CHUNK_SIZE,
@@ -35,9 +36,10 @@ def run_cpu_pipeline(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     overlap: int = DEFAULT_CHUNK_OVERLAP,
     max_mismatches: int = DEFAULT_MAX_MISMATCHES,
+    _alignment_function: Callable[..., list[dict]] | None = None,
 ) -> list[dict]:
     """
-    Run the complete CPU-based CRISPR off-target detection pipeline.
+    Run the CRISPR off-target detection pipeline.
 
     Steps:
         1. Validate inputs.
@@ -46,13 +48,11 @@ def run_cpu_pipeline(
         4. Divide sequences into overlapping chunks.
         5. Detect PAM sites on both strands.
         6. Compare candidate protospacers against the guide.
-        7. Convert coordinates to genome-relative positions.
+        7. Convert coordinates to genomic positions.
         8. Remove duplicated candidate sites.
 
-    Returns:
-        A list of candidate off-target sites with chromosome ID,
-        strand, genomic coordinates, PAM, protospacer,
-        and mismatch count.
+    The alignment function can be replaced by a compatible
+    backend while preserving default CPU behavior.
 
     Coordinates are zero-based and end-exclusive.
     """
@@ -60,8 +60,7 @@ def run_cpu_pipeline(
     # Step 1: Normalize and validate the guide.
     guide = preprocess_sequence(guide)
 
-    # Reuse existing alignment validation for the guide length
-    # and mismatch threshold, even when no PAM sites are found.
+    # Reuse existing CPU alignment validation.
     align_guide_to_candidates(
         guide,
         [],
@@ -90,26 +89,34 @@ def run_cpu_pipeline(
             f"chunk_size must be at least {window_length}."
         )
 
-    # Overlap must retain every possible complete target window.
+    # Ensure that target sites crossing chunk boundaries
+    # are not missed.
     if overlap < window_length - 1:
         raise ValueError(
             f"overlap must be at least {window_length - 1} "
             "to avoid missing target sites at chunk boundaries."
         )
 
-    # Step 3: Parse the FASTA file.
+    # Step 3: Select the alignment function.
+    alignment_function = (
+        _alignment_function
+        if _alignment_function is not None
+        else align_guide_to_candidates
+    )
+
+    # Step 4: Parse the FASTA file.
     records = parse_fasta(fasta_path)
 
     results = []
     seen_sites = set()
 
-    # Step 4: Process each FASTA record independently.
+    # Step 5: Process each FASTA record.
     for record_index, record in enumerate(records):
 
         chromosome_id = record["id"]
         sequence = preprocess_sequence(record["sequence"])
 
-        # Step 5: Divide the chromosome into overlapping chunks.
+        # Step 6: Divide the chromosome into chunks.
         chunks = chunk_sequence(
             sequence,
             chromosome_id=chromosome_id,
@@ -117,24 +124,24 @@ def run_cpu_pipeline(
             overlap=overlap,
         )
 
-        # Step 6: Process every chunk.
+        # Step 7: Process each chunk.
         for chunk in chunks:
 
-            # Detect potential SpCas9 sites on both DNA strands.
+            # Detect PAM sites on forward and reverse strands.
             candidates = find_pam_sites(
                 chunk["sequence"],
                 guide_length=DEFAULT_GUIDE_LENGTH,
                 pam_pattern=DEFAULT_PAM_PATTERN,
             )
 
-            # Compare the guide with candidate protospacers.
-            alignments = align_guide_to_candidates(
+            # Step 8: Align candidates using the selected backend.
+            alignments = alignment_function(
                 guide,
                 candidates,
                 max_mismatches=max_mismatches,
             )
 
-            # Step 7: Convert local coordinates to genomic coordinates.
+            # Step 9: Convert coordinates to genomic positions.
             for alignment in alignments:
 
                 result = alignment.copy()
@@ -144,9 +151,7 @@ def run_cpu_pipeline(
 
                 result["chromosome_id"] = chromosome_id
 
-                # Step 8: Remove duplicates from overlapping chunks.
-                # The record index distinguishes separate FASTA records,
-                # even if two records have the same identifier.
+                # Step 10: Remove duplicates from overlapping chunks.
                 site_key = (
                     record_index,
                     result["strand"],
